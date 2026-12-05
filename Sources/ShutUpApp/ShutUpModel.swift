@@ -27,6 +27,28 @@ final class ShutUpModel: ObservableObject {
 
     var mutedCount: Int { settings.mutedApps.count }
 
+    /// "Öndeki hariç" için: bizden başka en son öne gelen uygulama (bundle ID'si yoksa nil).
+    ///
+    /// Yalnızca panel açılırken bakmak yetmiyordu: uygulama Spotlight/Finder ile öne gelince
+    /// eski bir değer kalıyor, bundle ID'si olmayan bir uygulama öndeyken de eskisi seçilip
+    /// asıl kullanılan uygulama susturuluyordu. Etkinleşme bildirimleriyle sürekli güncel.
+    private var lastOtherFrontmost: String?
+
+    private func trackFrontmostApps() {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
+            lastOtherFrontmost = front.bundleIdentifier
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier != ownPID else { return }
+            let bundleID = app.bundleIdentifier
+            MainActor.assumeIsolated { self?.lastOtherFrontmost = bundleID }
+        }
+    }
+
     /// Şu an duyulmayan bir şey var mı? Menü simgesinin bantlı hâli buna bakar.
     ///
     /// Yalnızca `mutedCount`'a bakmak yetmiyor: "Hepsini sustur", "Öndeki hariç" ve
@@ -64,6 +86,7 @@ final class ShutUpModel: ObservableObject {
 
     func startListening() {
         Self.trace("startListening çağrıldı")
+        trackFrontmostApps()
         lastSeenVolumes = settings.volumes
 
         // Yedek yol: ayarları düzenli olarak oku.
@@ -258,8 +281,18 @@ final class ShutUpModel: ObservableObject {
     /// Öndeki uygulama hariç her şeyi sustur. Bu da geri alınabilir:
     /// ilk basışta önceki durum saklanır.
     func soloFrontmost() {
-        if settings.snapshot == nil { settings.snapshot = settings.volumes }
-        guard let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return }
+        // Panel tıklanınca öne Shut Up The Mac geçebiliyor; o an bakılırsa uygulama kendini
+        // seçip asıl kullanılan uygulamayı da susturuyordu. Önde biz varsak (süreç kimliğiyle
+        // bakılıyor; imzasız derlemede bundle ID yok), bizden önce öndeki uygulama kullanılır.
+        // Öndeki uygulama tanınamıyorsa (bundle ID yok) ya da kapanmışsa hiçbir şey yapılmaz.
+        let front = NSWorkspace.shared.frontmostApplication
+        let candidate = (front != nil && front?.processIdentifier != ProcessInfo.processInfo.processIdentifier)
+            ? front?.bundleIdentifier
+            : lastOtherFrontmost
+        guard let frontmost = candidate,
+              !NSRunningApplication.runningApplications(withBundleIdentifier: frontmost).isEmpty else { return }
+        // Anlık görüntü yalnızca mod gerçekten açılacaksa alınır: önce alınıp sonra
+        // vazgeçilince düğme "Geri al"a dönüyor, basınca da her şeyi susturuyordu.
         if !settings.exclusiveMute { settings.snapshot = settings.volumes }
         settings.exclusiveMute = true
         settings.allowList = [frontmost]
@@ -434,10 +467,37 @@ final class ShutUpModel: ObservableObject {
         for group in groups where settings.allowList.contains(group.bundleID) {
             let level = settings.volume(for: group.bundleID)
             let night = settings.isNightMode(group.bundleID) ? settings.nightSettings : nil
-            guard level < 1 || night != nil else { continue }
+            if level < 1 || night != nil {
+                targets.append(VolumeEngine.Target(bundleID: group.bundleID, name: group.name,
+                                                   members: Set(group.members.map(\.id)),
+                                                   processBundleIDs: Set(group.members.compactMap(\.bundleID)),
+                                                   gain: level, nightMode: night))
+                continue
+            }
+
+            // Uygulama duyuluyor ama içinden tek tek susturulmuş yardımcı süreçler var:
+            // dışlayıcı tap onları kapsamadığı için kendi sessiz yolları olmalı (mod dışındaki gibi).
+            let individual = group.members.filter { mutedProcesses.contains($0.pid) }
+            guard !individual.isEmpty else { continue }
             targets.append(VolumeEngine.Target(bundleID: group.bundleID, name: group.name,
-                                               members: Set(group.members.map(\.id)),
-                                               processBundleIDs: Set(group.members.compactMap(\.bundleID)),
+                                               members: Set(individual.map(\.id)),
+                                               processBundleIDs: Set(individual.compactMap(\.bundleID)),
+                                               gain: 0))
+        }
+
+        // İzinli ama şu an kapalı uygulamalar: kısık seviyeleri ya da gece modları, mod
+        // dışındaki gibi öğrenilmiş bundle ID'lerle ayakta tutulur; yoksa açıldıkları ilk
+        // anda tam seviyede ve işlenmeden çalıyorlardı.
+        let live = Set(groups.map(\.bundleID))
+        for bundleID in settings.allowList where !live.contains(bundleID) {
+            let level = settings.volume(for: bundleID)
+            let night = settings.isNightMode(bundleID) ? settings.nightSettings : nil
+            guard level < 1 || night != nil else { continue }
+            let known = settings.knownMembers(of: bundleID)
+            guard !known.isEmpty else { continue }
+            targets.append(VolumeEngine.Target(bundleID: bundleID,
+                                               name: bundleID.split(separator: ".").last.map(String.init) ?? bundleID,
+                                               members: [], processBundleIDs: Set(known),
                                                gain: level, nightMode: night))
         }
         return targets

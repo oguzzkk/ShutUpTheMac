@@ -1,4 +1,5 @@
 import Accelerate
+import Synchronization
 import CoreAudio
 import Foundation
 import OSLog
@@ -58,6 +59,7 @@ public final class VolumeEngine {
         /// Yolun bağlı olduğu çıkış aygıtı — kulaklık/hoparlör değişiminde
         /// yolun gerçekten yenilendiğini dışarıdan doğrulayabilmek için.
         var outputDeviceName = "?"
+        var outputDeviceID = AudioObjectID(kAudioObjectUnknown)
 
         init(bundleID: String, members: Set<AudioObjectID>, identity: Set<String>) {
             self.bundleID = bundleID
@@ -142,19 +144,7 @@ public final class VolumeEngine {
         // Dışlayıcı hedef birleştirmeye girmemeli: birleştirme "şunları sustur" listesi
         // üretiyor, oysa dışlayıcı hedef "şunlar hariç her şeyi sustur" demek. Karışınca
         // kural tersine dönüyor ve izin verilen uygulamalar susturuluyordu.
-        let exclusiveTargets = valid.filter(\.exclusive)
-        let silent = valid.filter { !$0.exclusive && $0.gain <= 0 }
-        let attenuated = valid.filter { !$0.exclusive && $0.gain > 0 }
-
-        // Susturulanları tek bir hedefte birleştir.
-        let merged: Target? = silent.isEmpty ? nil : Target(
-            bundleID: Self.silentChannelKey,
-            name: "susturulanlar (\(silent.count))",
-            members: silent.reduce(into: Set<AudioObjectID>()) { $0.formUnion($1.members) },
-            processBundleIDs: silent.reduce(into: Set<String>()) { $0.formUnion($1.processBundleIDs) },
-            gain: 0)
-
-        let effective = attenuated + exclusiveTargets + (merged.map { [$0] } ?? [])
+        let effective = effectiveTargets(from: valid)
         let wanted = Set(effective.map(\.bundleID))
 
         // Artık ayarı olmayan uygulamaların yolunu kapat — diğerlerine dokunmadan.
@@ -185,6 +175,23 @@ public final class VolumeEngine {
         }
     }
 
+    /// Kurulacak yollar: kısılanlar ve dışlayıcı hedef kendi yollarında, susturulanlar tek yolda.
+    private func effectiveTargets(from valid: [Target]) -> [Target] {
+        let exclusiveTargets = valid.filter(\.exclusive)
+        let silent = valid.filter { !$0.exclusive && $0.gain <= 0 }
+        let attenuated = valid.filter { !$0.exclusive && $0.gain > 0 }
+
+        // Susturulanları tek bir hedefte birleştir.
+        let merged: Target? = silent.isEmpty ? nil : Target(
+            bundleID: Self.silentChannelKey,
+            name: "susturulanlar (\(silent.count))",
+            members: silent.reduce(into: Set<AudioObjectID>()) { $0.formUnion($1.members) },
+            processBundleIDs: silent.reduce(into: Set<String>()) { $0.formUnion($1.processBundleIDs) },
+            gain: 0)
+
+        return attenuated + exclusiveTargets + (merged.map { [$0] } ?? [])
+    }
+
     /// İzin verilmediğinde Core Audio çağrısı süresiz bekliyor; 4 saniyede bitmezse
     /// izin sorunu kabul edilir ve uygulama donmadan devam eder.
     private func openChannelWithWatchdog(for target: Target) throws {
@@ -196,16 +203,45 @@ public final class VolumeEngine {
         var result: Result<Channel, Error>?
         let finished = DispatchSemaphore(value: 0)
         let bundleID = target.bundleID
+        let abandoned = BuildAbandonment()   // yalnızca audioQueue üzerinde okunup yazılır
 
         DispatchQueue(label: "com.oguzkaan.shutupthemac.audio.build").async { [weak self] in
             guard let self else { finished.signal(); return }
-            do { result = .success(try openChannel(for: target)) } catch { result = .failure(error) }
+            var built: Channel?
+            do {
+                let channel = try openChannel(for: target)
+                built = channel
+                result = .success(channel)
+            } catch { result = .failure(error) }
             finished.signal()
             // Geç de olsa döndüyse kaydı temizle; takılı kalan iş parçacığı buraya hiç gelmez.
-            audioQueue.async { [weak self] in self?.pendingBuilds.remove(bundleID) }
+            audioQueue.async { [weak self] in
+                guard let self else { return }
+                pendingBuilds.remove(bundleID)
+                guard abandoned.value, let built else { return }
+                // Bekleyen taraf zaman aşımında vazgeçti ama kurulum sonunda başardı. Yol hâlâ
+                // isteniyorsa sahiplen: sökülürse hedef, bekleme süresi (60 sn) dolana dek
+                // susturulmamış kalıyordu. İstenmiyorsa ya da başka çıkış aygıtına kurulduysa
+                // sök ve güncel hedefleri hemen kur. (Sahipsiz bırakılırsa IOProc'u çalışan,
+                // hiçbir kaydı olmayan yol uygulama kapanana dek sesi keserdi.)
+                if channels[bundleID] == nil,
+                   let wanted = effectiveTargets(from: lastTargets).first(where: { $0.bundleID == bundleID }),
+                   identity(of: wanted) == built.identity,
+                   (try? defaultOutputDevice()) == built.outputDeviceID {
+                    built.dsp.gain = wanted.gain
+                    built.dsp.setNightMode(wanted.nightMode)
+                    channels[bundleID] = built
+                    cooldown.removeValue(forKey: bundleID)
+                } else {
+                    destroy(built)
+                    cooldown.removeValue(forKey: bundleID)
+                    applyOnAudioQueue(lastTargets)
+                }
+            }
         }
 
         if finished.wait(timeout: .now() + 4) == .timedOut {
+            abandoned.value = true
             cooldown[bundleID] = Date().addingTimeInterval(60)
             if permissionGranted {
                 trace("zaman aşımı (izin var) — 60 sn yeniden denenmeyecek: \(target.name)")
@@ -289,8 +325,21 @@ public final class VolumeEngine {
         description.muteBehavior = .mutedWhenTapped   // biz okurken doğrudan ses çıkmasın
 
         try check(AudioHardwareCreateProcessTap(description, &channel.tapID), "tap oluşturma")
+
+        // Buradan sonra bir adım hata verirse o ana kadar kurulanlar (tap, aggregate, IOProc,
+        // dinleyici) geri toplanmalı: kanal kaydedilmediği için `closeChannel` onları hiç
+        // görmüyor, kalan tap okuyanı olmadan sesi kesik tutabiliyordu.
+        do {
+            try finishChannel(channel, for: target)
+            return channel
+        } catch {
+            destroy(channel)
+            throw error
+        }
+    }
+
+    private func finishChannel(_ channel: Channel, for target: Target) throws {
         guard let tapUID = stringProperty(channel.tapID, kAudioTapPropertyUID) else {
-            AudioHardwareDestroyProcessTap(channel.tapID)
             throw CAError(status: -1, what: "tap UID")
         }
 
@@ -313,12 +362,12 @@ public final class VolumeEngine {
 
         let outputID = try defaultOutputDevice()
         guard let outputUID = stringProperty(outputID, kAudioDevicePropertyDeviceUID) else {
-            AudioHardwareDestroyProcessTap(channel.tapID)
             throw CAError(status: -1, what: "çıkış aygıtı UID")
         }
         aggregate[kAudioAggregateDeviceMainSubDeviceKey] = outputUID
         aggregate[kAudioAggregateDeviceSubDeviceListKey] = [[kAudioSubDeviceUIDKey: outputUID]]
         channel.outputDeviceName = stringProperty(outputID, kAudioObjectPropertyName) ?? outputUID
+        channel.outputDeviceID = outputID
         try check(AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &channel.aggregateID),
                   "aggregate device")
 
@@ -345,11 +394,16 @@ public final class VolumeEngine {
         try check(AudioDeviceStart(channel.aggregateID, procID), "IOProc başlatma")
 
         trace("yol açıldı: \(target.name) · dışlayıcı=\(target.exclusive) · süreç=\(target.members.count) · bundle=\(target.processBundleIDs.sorted().joined(separator: ",")) · kazanç=\(target.gain)")
-        return channel
     }
 
     private func closeChannel(_ bundleID: String) {
         guard let channel = channels.removeValue(forKey: bundleID) else { return }
+        destroy(channel)
+        trace("yol kapandı: \(bundleID)")
+    }
+
+    /// Kanalın kurduğu her şeyi söker; yarım kalmış kurulumlarda da güvenle çağrılır.
+    private func destroy(_ channel: Channel) {
         if let listener = channel.overloadListener, channel.aggregateID != AudioObjectID(kAudioObjectUnknown) {
             var address = propertyAddress(kAudioDeviceProcessorOverload)
             AudioObjectRemovePropertyListenerBlock(channel.aggregateID, &address, audioListenerQueue, listener)
@@ -364,7 +418,6 @@ public final class VolumeEngine {
         if channel.tapID != AudioObjectID(kAudioObjectUnknown) {
             AudioHardwareDestroyProcessTap(channel.tapID)
         }
-        trace("yol kapandı: \(bundleID)")
     }
 
     /// Gerçek zamanlı geri çağırım: tap girdisini kazançla çıkışa yazar.
@@ -409,6 +462,11 @@ public final class VolumeEngine {
                                                count: Int(input.pointee.mNumberBuffers))
         var scale = gain
         var inputPeak: Float = 0
+        // Ölçme kararı çağrı başında bir kez veriliyor: giriş tepesi ile kayıt aynı çağrıda
+        // olmalı. (Girdi sayaç artmadan, kayıt arttıktan sonra kontrol edildiğinde ikisi hiç
+        // aynı çağrıya denk gelmiyordu ve giriş tepesi hep 0 görünüyordu.)
+        meterTick &+= 1
+        let measure = meterTick % 32 == 0
 
         for index in 0..<inputBuffers.count {
             let buffer = inputBuffers[index]
@@ -418,15 +476,25 @@ public final class VolumeEngine {
             // çıkış = giriş * kazanç + çıkış
             vDSP_vsma(sourceData, 1, &scale, destinationData, 1, destinationData, 1, count)
 
-            if meterTick % 32 == 0 {
+            if measure {
                 var peak: Float = 0
                 vDSP_maxmgv(sourceData, 1, &peak, count)
                 if peak > inputPeak { inputPeak = peak }
             }
         }
 
-        meterTick &+= 1
-        if meterTick % 32 == 0 {
+        // Gece modu: karıştırılmış çıktıyı sıkıştırıp konuşmayı öne çıkar. Kazanç 1'de de
+        // çalışır (gece modu açık, ses tam seviyede). Çıkış karşılıklı (interleaved) stereo.
+        // İşlemci referansı ARC'a dokunmadan kullanılıyor: gerçek zamanlı iş parçacığında
+        // retain/release bile riskli.
+        if let night = dsp.nightProcessor {
+            let channels = max(1, Int(destination.mNumberChannels))
+            night._withUnsafeGuaranteedRef {
+                $0.process(destinationData, frameCount: Int(frameCount) / channels, channels: channels)
+            }
+        }
+
+        if measure {
             var outputPeak: Float = 0
             vDSP_maxmgv(destinationData, 1, &outputPeak, frameCount)
             meters.record(input: inputPeak, output: outputPeak)
@@ -465,13 +533,46 @@ public final class VolumeEngine {
 final class ChannelDSP: @unchecked Sendable {
     var gain: Float = 1.0
     var sampleRate: Float = 48_000
-    private(set) var nightModeEnabled = false
-    let processor = NightModeProcessor()
 
+    /// Render iş parçacığının kullandığı gece modu işlemcisi; nil = gece modu kapalı.
+    ///
+    /// Çalışan işlemci yerinde yeniden yapılandırılmıyor: `configure` filtre durumunu ve
+    /// katsayıları sıfırlıyor, render o sırada aynı alanları okuyorsa tıkırtı ya da bozuk
+    /// katsayıyla gürültü patlaması çıkıyordu. Bunun yerine yeni işlemci burada hazırlanıp
+    /// tek bir atomik yazımla yayınlanıyor; render her çağrının başında bir kez okuyor.
+    private let active = Atomic<UnsafeMutableRawPointer?>(nil)
+
+    /// Yayındaki işlemcinin sahibi (atomik işaretçi ARC sayımı tutmuyor).
+    private var owned: NightModeProcessor?
+    /// Yerinden edilenler: render o an hâlâ eskisini kullanıyor olabilir, bu yüzden yol
+    /// kapanana kadar serbest bırakılmıyorlar. Yalnızca kademe/aç-kapa değişiminde büyüyor.
+    private var retired: [NightModeProcessor] = []
+    private var configured: (settings: NightModeSettings, sampleRate: Float)?
+
+    var nightProcessor: Unmanaged<NightModeProcessor>? {
+        active.load(ordering: .acquiring).map { Unmanaged<NightModeProcessor>.fromOpaque($0) }
+    }
+
+    /// Ayar değişmediyse hiçbir şey yapmaz: her `apply` turunda çağrılıyor ve her seferinde
+    /// yeni işlemci kurmak sıkıştırıcının zarfını sıfırlardı.
     func setNightMode(_ settings: NightModeSettings?) {
-        guard let settings else { nightModeEnabled = false; return }
-        processor.configure(sampleRate: sampleRate, settings: settings)
-        nightModeEnabled = true
+        if let settings {
+            if let configured, configured.settings == settings, configured.sampleRate == sampleRate { return }
+            let next = NightModeProcessor()
+            next.configure(sampleRate: sampleRate, settings: settings)
+            publish(next)
+            configured = (settings, sampleRate)
+        } else {
+            guard configured != nil else { return }
+            publish(nil)
+            configured = nil
+        }
+    }
+
+    private func publish(_ next: NightModeProcessor?) {
+        active.store(next.map { Unmanaged.passUnretained($0).toOpaque() }, ordering: .releasing)
+        if let owned { retired.append(owned) }
+        owned = next
     }
 }
 
@@ -489,4 +590,10 @@ public final class Meters: @unchecked Sendable {
     }
 
     public func reset() { inputPeak = 0; outputPeak = 0; callbacks = 0 }
+}
+
+/// Zaman aşımına uğrayan kurulumun sonradan tamamlanıp tamamlanmadığını iki iş parçacığı
+/// arasında taşır. Hem yazım hem okuma `audioQueue` üzerinde yapılıyor, sıralama oradan geliyor.
+private final class BuildAbandonment: @unchecked Sendable {
+    var value = false
 }

@@ -189,6 +189,19 @@ public final class Settings {
             var allowed = allowList
             if muted { allowed.remove(key) } else { allowed.insert(key) }
             allowList = allowed
+            // Mod açılmadan önce susturulmuş bir uygulama: izin listesine girmesi yetmiyordu,
+            // kayıtlı 0 durdukça `volume(for:)` yine 0 döndürüyor ve uygulama sessiz kalıyordu.
+            // (`setVolume` ise yeni seviyeyi zaten kaydın üstüne yazıyor.)
+            //
+            // Susturma öncesi seviye kaydı burada silinmiyor: "Geri al" anlık görüntüdeki 0'ı
+            // geri yazınca o seviyenin tek hafızası bu kayıt; silinirse uygulama sonradan
+            // %30 yerine %100 açılıyordu.
+            if !muted, volumes[key] == 0 {
+                var current = volumes
+                let restored = preMuteVolume(for: key)
+                if restored >= 1 { current.removeValue(forKey: key) } else { current[key] = restored }
+                volumes = current
+            }
             return
         }
         if muted {
