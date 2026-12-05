@@ -23,14 +23,22 @@ public final class VolumeEngine {
         /// tap'in onu kendiliğinden geri alabilmesi için gerekiyor.
         public let processBundleIDs: Set<String>
         public let gain: Float
+        /// Gece modu: dinamik aralığı sıkıştırıp konuşmayı öne çıkarır.
+        public let nightMode: NightModeSettings?
+        /// true ise `members`/`processBundleIDs` kapsanacakları değil, **dışlanacakları**
+        /// anlatır: "bunlar hariç her şey". Sonradan doğan süreçler kendiliğinden kapsanır.
+        public let exclusive: Bool
 
         public init(bundleID: String, name: String, members: Set<AudioObjectID>,
-                    processBundleIDs: Set<String> = [], gain: Float) {
+                    processBundleIDs: Set<String> = [], gain: Float,
+                    nightMode: NightModeSettings? = nil, exclusive: Bool = false) {
+            self.nightMode = nightMode
             self.bundleID = bundleID
             self.name = name
             self.members = members
             self.processBundleIDs = processBundleIDs
             self.gain = gain
+            self.exclusive = exclusive
         }
     }
 
@@ -42,7 +50,7 @@ public final class VolumeEngine {
         /// hatırladığı için imza bundle ID kümesidir: süreç ölüp yeniden doğduğunda
         /// yol yıkılmaz, tap yeni süreci kendisi geri alır.
         var identity: Set<String> = []
-        let gain = GainBox()
+        let dsp = ChannelDSP()
         var tapID = AudioObjectID(kAudioObjectUnknown)
         var aggregateID = AudioObjectID(kAudioObjectUnknown)
         var ioProcID: AudioDeviceIOProcID?
@@ -128,11 +136,15 @@ public final class VolumeEngine {
     }
 
     private func applyOnAudioQueue(_ targets: [Target]) {
-        let valid = targets.filter { !$0.members.isEmpty || !$0.processBundleIDs.isEmpty }
+        let valid = targets.filter { $0.exclusive || !$0.members.isEmpty || !$0.processBundleIDs.isEmpty }
         lastTargets = valid
 
-        let silent = valid.filter { $0.gain <= 0 }
-        let attenuated = valid.filter { $0.gain > 0 }
+        // Dışlayıcı hedef birleştirmeye girmemeli: birleştirme "şunları sustur" listesi
+        // üretiyor, oysa dışlayıcı hedef "şunlar hariç her şeyi sustur" demek. Karışınca
+        // kural tersine dönüyor ve izin verilen uygulamalar susturuluyordu.
+        let exclusiveTargets = valid.filter(\.exclusive)
+        let silent = valid.filter { !$0.exclusive && $0.gain <= 0 }
+        let attenuated = valid.filter { !$0.exclusive && $0.gain > 0 }
 
         // Susturulanları tek bir hedefte birleştir.
         let merged: Target? = silent.isEmpty ? nil : Target(
@@ -142,7 +154,7 @@ public final class VolumeEngine {
             processBundleIDs: silent.reduce(into: Set<String>()) { $0.formUnion($1.processBundleIDs) },
             gain: 0)
 
-        let effective = attenuated + (merged.map { [$0] } ?? [])
+        let effective = attenuated + exclusiveTargets + (merged.map { [$0] } ?? [])
         let wanted = Set(effective.map(\.bundleID))
 
         // Artık ayarı olmayan uygulamaların yolunu kapat — diğerlerine dokunmadan.
@@ -153,7 +165,9 @@ public final class VolumeEngine {
         for target in effective {
             if let channel = channels[target.bundleID] {
                 if channel.identity == identity(of: target) {
-                    channel.gain.value = target.gain      // yalnızca seviye değişti
+                    // Yalnızca seviye ya da gece modu değişti — yolu yeniden kurmaya gerek yok.
+                    channel.dsp.gain = target.gain
+                    channel.dsp.setNightMode(target.nightMode)
                     continue
                 }
                 closeChannel(target.bundleID)             // kapsam değişti, tazele
@@ -221,6 +235,10 @@ public final class VolumeEngine {
     /// Yolun kimliği: macOS 26'da bundle ID kümesi (süreç yenilenmesi yolu bozmaz),
     /// daha eskisinde süreç nesneleri.
     private func identity(of target: Target) -> Set<String> {
+        if target.exclusive {
+            return Set(target.processBundleIDs.map { "!" + $0 })
+                .union(target.members.map { "!p" + String($0) })
+        }
         if #available(macOS 26.0, *), !target.processBundleIDs.isEmpty {
             return target.processBundleIDs
         }
@@ -230,7 +248,8 @@ public final class VolumeEngine {
     private func openChannel(for target: Target) throws -> Channel {
         let channel = Channel(bundleID: target.bundleID, members: target.members,
                               identity: identity(of: target))
-        channel.gain.value = target.gain
+        channel.dsp.gain = target.gain
+        channel.dsp.setNightMode(target.nightMode)
 
         let description: CATapDescription
 
@@ -241,7 +260,19 @@ public final class VolumeEngine {
         // anda yeniden kurmaya yetişilemiyor. Bundle ID'ye kurulan tap, süreç var olmasa
         // bile ayakta kalıyor ve süreç doğduğu anda onu kapsıyor. Aynı şey kapalı bir
         // uygulamayı önceden susturmayı da mümkün kılıyor.
-        if #available(macOS 26.0, *), !target.processBundleIDs.isEmpty {
+        if target.exclusive {
+            // "Şunlar hariç her şey": kapsam sonradan doğan süreçleri de içerir,
+            // dolayısıyla yeni pencere/sekme sesleri sızmaz.
+            description = CATapDescription()
+            description.isExclusive = true
+            description.processes = Array(target.members)
+            description.isMixdown = true
+            description.isMono = false
+            if #available(macOS 26.0, *) {
+                if !target.processBundleIDs.isEmpty { description.bundleIDs = Array(target.processBundleIDs) }
+                description.isProcessRestoreEnabled = true
+            }
+        } else if #available(macOS 26.0, *), !target.processBundleIDs.isEmpty {
             description = CATapDescription()
             description.bundleIDs = Array(target.processBundleIDs)
             description.processes = []
@@ -275,6 +306,11 @@ public final class VolumeEngine {
                                                kAudioSubTapDriftCompensationKey: 1]],
         ]
 
+        if let format = scalar(channel.tapID, kAudioTapPropertyFormat, AudioStreamBasicDescription()) {
+            channel.dsp.sampleRate = Float(format.mSampleRate)
+            channel.dsp.setNightMode(target.nightMode)   // örnekleme hızıyla birlikte katsayılar tazelensin
+        }
+
         let outputID = try defaultOutputDevice()
         guard let outputUID = stringProperty(outputID, kAudioDevicePropertyDeviceUID) else {
             AudioHardwareDestroyProcessTap(channel.tapID)
@@ -286,11 +322,11 @@ public final class VolumeEngine {
         try check(AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &channel.aggregateID),
                   "aggregate device")
 
-        let gain = channel.gain
+        let dsp = channel.dsp
         var procID: AudioDeviceIOProcID?
         try check(AudioDeviceCreateIOProcIDWithBlock(&procID, channel.aggregateID, nil) {
             _, inputData, _, outputData, _ in
-            Self.render(input: inputData, output: outputData, gain: gain.value)
+            Self.render(input: inputData, output: outputData, dsp: dsp)
         }, "IOProc")
 
         guard let procID else { throw CAError(status: -1, what: "IOProc kimliği") }
@@ -308,7 +344,7 @@ public final class VolumeEngine {
 
         try check(AudioDeviceStart(channel.aggregateID, procID), "IOProc başlatma")
 
-        trace("yol açıldı: \(target.name) · süreç=\(target.members.count) · kazanç=\(target.gain)")
+        trace("yol açıldı: \(target.name) · dışlayıcı=\(target.exclusive) · süreç=\(target.members.count) · bundle=\(target.processBundleIDs.sorted().joined(separator: ",")) · kazanç=\(target.gain)")
         return channel
     }
 
@@ -344,7 +380,8 @@ public final class VolumeEngine {
     ///  • Ölçerler her çağrıda değil, seyrek güncelleniyor; tanı içindir, sesten önemli değil.
     private static func render(input: UnsafePointer<AudioBufferList>,
                                output: UnsafeMutablePointer<AudioBufferList>,
-                               gain: Float) {
+                               dsp: ChannelDSP) {
+        let gain = dsp.gain
         let outputBuffers = UnsafeMutableAudioBufferListPointer(output)
         for outputBuffer in outputBuffers {
             memset(outputBuffer.mData, 0, Int(outputBuffer.mDataByteSize))
@@ -423,9 +460,19 @@ public final class VolumeEngine {
     }
 }
 
-/// IOProc'un kilitsiz okuduğu tek kazanç değeri.
-final class GainBox: @unchecked Sendable {
-    var value: Float = 1.0
+/// IOProc'un kilitsiz okuduğu ses işleme durumu.
+/// Gerçek zamanlı iş parçacığından okunur; ayar değişiklikleri basit atamalarla yapılır.
+final class ChannelDSP: @unchecked Sendable {
+    var gain: Float = 1.0
+    var sampleRate: Float = 48_000
+    private(set) var nightModeEnabled = false
+    let processor = NightModeProcessor()
+
+    func setNightMode(_ settings: NightModeSettings?) {
+        guard let settings else { nightModeEnabled = false; return }
+        processor.configure(sampleRate: sampleRate, settings: settings)
+        nightModeEnabled = true
+    }
 }
 
 /// Ses yolundan geçen sinyalin tepe değerleri (tanı amaçlı).

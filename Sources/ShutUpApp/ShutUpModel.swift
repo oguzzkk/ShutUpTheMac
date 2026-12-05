@@ -27,6 +27,22 @@ final class ShutUpModel: ObservableObject {
 
     var mutedCount: Int { settings.mutedApps.count }
 
+    /// Şu an duyulmayan bir şey var mı? Menü simgesinin bantlı hâli buna bakar.
+    ///
+    /// Yalnızca `mutedCount`'a bakmak yetmiyor: "Hepsini sustur", "Öndeki hariç" ve
+    /// tek uygulamayı solo'lamak artık dışlayıcı mod açıyor ve uygulamalara tek tek
+    /// "ses 0" yazmıyor. O modda `mutedCount` 0 kaldığı için simge sakin görünüyordu.
+    var isSilencing: Bool {
+        settings.exclusiveMute || mutedCount > 0 || !mutedProcesses.isEmpty
+    }
+
+    /// Geri açılacak herhangi bir ayar var mı (susturma, kısma, dışlayıcı mod, tek süreç)?
+    /// "Tümünü aç" düğmesi buna bakar; aksi hâlde tam en çok gerektiği anda —
+    /// hepsi susturulmuşken — gizleniyordu.
+    var hasAnythingToRestore: Bool {
+        settings.exclusiveMute || !settings.volumes.isEmpty || !mutedProcesses.isEmpty
+    }
+
     init() {
         monitor.onChange = { [weak self] processes in
             guard let self else { return }
@@ -114,6 +130,31 @@ final class ShutUpModel: ObservableObject {
     /// Kullanıcı bu uygulamaya dokundu — sıralamada yukarı çıkmasını sağlar.
     func recordUsage(_ bundleID: String) { settings.recordUsage(bundleID) }
 
+    // MARK: Gece modu
+
+    func isNightMode(_ bundleID: String) -> Bool { settings.isNightMode(bundleID) }
+
+    var nightModeAppCount: Int { settings.nightModeApps.count }
+
+    func showNightMenu() { optionsMenu.showNightMenu() }
+
+    /// Gece modunu her yerde kapatır — menüdeki "Kapalı" seçeneği.
+    func turnNightModeOff() {
+        settings.nightModeApps = []
+        reapply()
+    }
+
+    func toggleNightMode(_ group: AppGroup) {
+        settings.recordUsage(group.bundleID)
+        settings.setNightMode(!settings.isNightMode(group.bundleID), for: group.bundleID)
+        reapply()
+    }
+
+    var nightIntensity: NightModeSettings.Intensity {
+        get { settings.nightIntensity }
+        set { settings.nightIntensity = newValue; reapply() }
+    }
+
     // MARK: Arayüz dili
 
     var languageCode: String { settings.languageCode }
@@ -167,19 +208,22 @@ final class ShutUpModel: ObservableObject {
     }
 
     /// Toplu işlem etkin mi? Etkinse düğme "geri al" görevi görür.
-    var bulkActive: Bool { settings.hasSnapshot }
+    var bulkActive: Bool { settings.exclusiveMute || settings.hasSnapshot }
 
     /// "Hepsini sustur" ↔ "geri al". İkinci basışta, ilk basıştan önceki
     /// seviyelerin tamamı (kısılmışlar dahil) aynen geri gelir.
     func toggleMuteAll() {
-        if let snapshot = settings.snapshot {
-            settings.volumes = snapshot
-            settings.snapshot = nil
+        if settings.exclusiveMute {
+            settings.exclusiveMute = false
+            settings.allowList = []
+            if let snapshot = settings.snapshot {
+                settings.volumes = snapshot
+                settings.snapshot = nil
+            }
         } else {
             settings.snapshot = settings.volumes
-            var volumes = settings.volumes
-            for group in visibleGroups { volumes[group.bundleID] = 0 }
-            settings.volumes = volumes
+            settings.exclusiveMute = true
+            settings.allowList = []
         }
         reapply()
     }
@@ -189,48 +233,45 @@ final class ShutUpModel: ObservableObject {
     func solo(_ group: AppGroup) {
         settings.recordUsage(group.bundleID)
 
-        if isSoloed(group), let snapshot = settings.snapshot {
-            settings.volumes = snapshot
-            settings.snapshot = nil
+        if isSoloed(group) {
+            settings.exclusiveMute = false
+            settings.allowList = []
+            if let snapshot = settings.snapshot {
+                settings.volumes = snapshot
+                settings.snapshot = nil
+            }
             reapply()
             return
         }
 
-        if settings.snapshot == nil { settings.snapshot = settings.volumes }
-        var volumes = settings.volumes
-        for other in visibleGroups where other.bundleID != group.bundleID {
-            volumes[other.bundleID] = 0
-        }
-        volumes.removeValue(forKey: group.bundleID)   // solo edilen tam sesle açılır
-        settings.volumes = volumes
+        if !settings.exclusiveMute { settings.snapshot = settings.volumes }
+        settings.exclusiveMute = true
+        settings.allowList = [group.bundleID]
         reapply()
     }
 
     /// Yalnızca bu uygulama duyuluyor mu? (Düğmenin açık/kapalı görünmesi için.)
     func isSoloed(_ group: AppGroup) -> Bool {
-        guard settings.hasSnapshot, settings.volume(for: group.bundleID) >= 1 else { return false }
-        let others = visibleGroups.filter { $0.bundleID != group.bundleID }
-        guard !others.isEmpty else { return false }
-        return others.allSatisfy { settings.isMuted($0.bundleID) }
+        settings.exclusiveMute && settings.allowList == [group.bundleID]
     }
 
     /// Öndeki uygulama hariç her şeyi sustur. Bu da geri alınabilir:
     /// ilk basışta önceki durum saklanır.
     func soloFrontmost() {
         if settings.snapshot == nil { settings.snapshot = settings.volumes }
-        let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        var volumes = settings.volumes
-        for group in visibleGroups where group.bundleID != frontmost {
-            volumes[group.bundleID] = 0
-        }
-        volumes.removeValue(forKey: frontmost ?? "")
-        settings.volumes = volumes
+        guard let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return }
+        if !settings.exclusiveMute { settings.snapshot = settings.volumes }
+        settings.exclusiveMute = true
+        settings.allowList = [frontmost]
         reapply()
     }
 
     func unmuteAll() {
+        settings.exclusiveMute = false
+        settings.allowList = []
         settings.volumes = [:]
         settings.snapshot = nil      // artık geri dönülecek bir durum kalmadı
+        mutedProcesses = []          // tek tek susturulmuş yardımcı süreçler de açılsın
         reapply()
     }
 
@@ -269,9 +310,13 @@ final class ShutUpModel: ObservableObject {
             "kuruluTap": volumeEngine.activeTapCount,
             "yolunCikisAygiti": volumeEngine.boundOutputDevices,
             "sesKesilmesi": VolumeEngine.overloads,
+            // Ölçerler her yazımdan sonra sıfırlanıyor: kümülatif tepe yerine
+            // "son birkaç saniyede ne geçti" bilgisi çok daha kullanışlı.
             "olcer": ["giris": VolumeEngine.meters.inputPeak,
                       "cikis": VolumeEngine.meters.outputPeak,
                       "cagri": VolumeEngine.meters.callbacks],
+            "tumunuAcGorunur": hasAnythingToRestore,
+            "simgeBantli": isSilencing,
             "mikrofonIzni": AVCaptureDevice.authorizationStatus(for: .audio).rawValue,
         ]
         // Zaman damgası dışındaki içerik aynıysa diske yazma (yoklama her 1,5 sn çalışıyor).
@@ -283,6 +328,7 @@ final class ShutUpModel: ObservableObject {
 
         guard let data = try? JSONSerialization.data(withJSONObject: status, options: [.prettyPrinted, .sortedKeys]) else { return }
         try? data.write(to: Settings.statusFileURL)
+        VolumeEngine.meters.reset()
     }
 
     /// Ses yolunun kuracağı hedefler: hangi uygulamanın hangi süreçleri, hangi kazançla.
@@ -302,14 +348,19 @@ final class ShutUpModel: ObservableObject {
                                   for: group.bundleID)
         }
 
+        if settings.exclusiveMute { return exclusiveTargets() }
+
         var targets = groups.compactMap { group -> VolumeEngine.Target? in
             let groupVolume = settings.volume(for: group.bundleID)
 
-            if groupVolume < 1 {
+            let night = settings.isNightMode(group.bundleID) ? settings.nightSettings : nil
+
+            // Gece modu açıksa ses tam seviyede olsa da yol kurulur: sesi işlememiz gerekiyor.
+            if groupVolume < 1 || night != nil {
                 return VolumeEngine.Target(bundleID: group.bundleID, name: group.name,
                                            members: Set(group.members.map(\.id)),
                                            processBundleIDs: Set(group.members.compactMap(\.bundleID)),
-                                           gain: groupVolume)
+                                           gain: groupVolume, nightMode: night)
             }
 
             let individual = group.members.filter { mutedProcesses.contains($0.pid) }
@@ -323,7 +374,20 @@ final class ShutUpModel: ObservableObject {
         // Ayarı olup da şu an listede görünmeyen uygulamalar: süreçleri uykuda ya da
         // uygulama kapalı. Öğrenilmiş bundle ID'lerle yolu ayakta tutuyoruz ki
         // ses çaldıkları ilk anda sessiz olsunlar.
-        let covered = Set(targets.map(\.bundleID))
+        var covered = Set(targets.map(\.bundleID))
+
+        // Kapalı uygulamalar için gece modu da sürsün
+        for bundleID in settings.nightModeApps where !covered.contains(bundleID) {
+            let known = settings.knownMembers(of: bundleID)
+            guard !known.isEmpty else { continue }
+            covered.insert(bundleID)
+            targets.append(VolumeEngine.Target(bundleID: bundleID,
+                                               name: bundleID.split(separator: ".").last.map(String.init) ?? bundleID,
+                                               members: [], processBundleIDs: Set(known),
+                                               gain: settings.volume(for: bundleID),
+                                               nightMode: settings.nightSettings))
+        }
+
         for (bundleID, gain) in settings.attenuatedVolumes where !covered.contains(bundleID) {
             let known = settings.knownMembers(of: bundleID)
             guard !known.isEmpty else { continue }
@@ -334,6 +398,48 @@ final class ShutUpModel: ObservableObject {
                                                gain: gain))
         }
 
+        return targets
+    }
+
+    /// "Şunlar hariç her şey sussun" modunun hedefleri.
+    ///
+    /// Tek bir dışlayıcı tap kuruluyor: izin listesindekiler dışarıda, kalan her şey
+    /// kapsamda. Sonradan doğan süreçler (yeni sekme, test için açılan pencere) kuralın
+    /// içinde doğduğu için sessiz başlıyor — liste tabanlı yöntemde yarım saniyelik
+    /// bir sızıntı penceresi vardı, böylece tamamen kapandı.
+    private func exclusiveTargets() -> [VolumeEngine.Target] {
+        var excludedMembers: Set<AudioObjectID> = []
+        var excludedBundles: Set<String> = []
+
+        for bundleID in settings.allowList {
+            excludedBundles.insert(bundleID)
+            excludedBundles.formUnion(settings.knownMembers(of: bundleID))
+            if let group = groups.first(where: { $0.bundleID == bundleID }) {
+                excludedMembers.formUnion(group.members.map(\.id))
+                excludedBundles.formUnion(group.members.compactMap(\.bundleID))
+            }
+        }
+        if let own = Bundle.main.bundleIdentifier { excludedBundles.insert(own) }
+
+        var targets = [VolumeEngine.Target(
+            bundleID: "\u{0000}exclusive",
+            name: "izinliler hariç her şey",
+            members: excludedMembers,
+            processBundleIDs: excludedBundles,
+            gain: 0,
+            exclusive: true)]
+
+        // İzin listesindekilerden sesi işlenmesi gerekenler (kısık ya da gece modu)
+        // kendi yollarını korur.
+        for group in groups where settings.allowList.contains(group.bundleID) {
+            let level = settings.volume(for: group.bundleID)
+            let night = settings.isNightMode(group.bundleID) ? settings.nightSettings : nil
+            guard level < 1 || night != nil else { continue }
+            targets.append(VolumeEngine.Target(bundleID: group.bundleID, name: group.name,
+                                               members: Set(group.members.map(\.id)),
+                                               processBundleIDs: Set(group.members.compactMap(\.bundleID)),
+                                               gain: level, nightMode: night))
+        }
         return targets
     }
 

@@ -6,6 +6,17 @@ import ShutUpCore
 /// Ayarları yazar ve çalışan uygulamaya "uygula" sinyali gönderir.
 
 let settings = Settings.shared
+
+/// IOProc ile ana iş parçacığı arasında tepe değeri taşımak için basit kutu.
+final class PeakBox: @unchecked Sendable { var value: Float = 0 }
+
+/// Core Audio durum kodunu hataya çevirir (çekirdekteki eşdeğeri modül içine kapalı).
+func check(_ status: OSStatus, _ what: String) throws {
+    guard status == noErr else {
+        throw NSError(domain: "shutup", code: Int(status),
+                      userInfo: [NSLocalizedDescriptionKey: "\(what) başarısız (OSStatus \(status))"])
+    }
+}
 let arguments = Array(CommandLine.arguments.dropFirst())
 
 func printList(verbose: Bool) throws {
@@ -120,6 +131,92 @@ do {
             print("Durum dosyası yok — uygulama çalışmıyor olabilir.")
         }
 
+    case "exclusive":
+        // "Şunlar hariç her şey" tap'i gerçekten dışlıyor mu? Ses yolunu kurup ölçer.
+        // kullanım: shutup exclusive <haric-tutulacak>  |  shutup exclusive pid:1234
+        let keepAudible = arguments.count > 1 ? arguments[1] : ""
+        let groups = try AppGroup.current(settings: settings)
+
+        var excludedProcesses: [AudioObjectID] = []
+        var excludedBundles: [String] = []
+        if keepAudible.hasPrefix("pid:"), let pid = pid_t(keepAudible.dropFirst(4)) {
+            for group in groups {
+                for member in group.members where member.pid == pid {
+                    excludedProcesses.append(member.id)
+                    if let bundle = member.bundleID { excludedBundles.append(bundle) }
+                }
+            }
+        } else if !keepAudible.isEmpty {
+            let bundleID = try resolve(keepAudible)
+            for group in groups where group.bundleID == bundleID {
+                excludedProcesses.append(contentsOf: group.members.map(\.id))
+                excludedBundles.append(contentsOf: group.members.compactMap(\.bundleID))
+            }
+        }
+
+        let description = CATapDescription()
+        description.isExclusive = true
+        description.processes = excludedProcesses
+        if #available(macOS 26.0, *), !excludedBundles.isEmpty {
+            description.bundleIDs = excludedBundles
+        }
+        description.isMixdown = true
+        description.isMono = false
+        description.isPrivate = true
+        description.muteBehavior = .mutedWhenTapped
+        description.name = "exclusive deneme"
+
+        var tapID = AudioObjectID(kAudioObjectUnknown)
+        try check(AudioHardwareCreateProcessTap(description, &tapID), "tap")
+        defer { AudioHardwareDestroyProcessTap(tapID) }
+        guard let tapUID = stringProperty(tapID, kAudioTapPropertyUID) else { break }
+        print("dışlanan: \(keepAudible.isEmpty ? "(hiçbiri — küresel tap)" : keepAudible) · süreç \(excludedProcesses.count) · bundle \(excludedBundles.count)")
+
+        var outputID = AudioObjectID(0); var outSize = UInt32(4)
+        var outAddr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &outAddr, 0, nil, &outSize, &outputID)
+        guard let outputUID = stringProperty(outputID, kAudioDevicePropertyDeviceUID) else { break }
+
+        let aggregate: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "exclusive deneme",
+            kAudioAggregateDeviceUIDKey: "com.oguzkaan.shutupthemac.test.\(UUID().uuidString)",
+            kAudioAggregateDeviceIsPrivateKey: 1,
+            kAudioAggregateDeviceMainSubDeviceKey: outputUID,
+            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outputUID]],
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: tapUID, kAudioSubTapDriftCompensationKey: 1]],
+        ]
+        var aggregateID = AudioObjectID(kAudioObjectUnknown)
+        try check(AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &aggregateID), "aggregate")
+        defer { AudioHardwareDestroyAggregateDevice(aggregateID) }
+
+        // Tanı amaçlı tepe taşıyıcı (çekirdekteki DSP kutusuna bağımlı olmasın)
+        final class PeakBox: @unchecked Sendable { var value: Float = 0 }
+        let peakBox = PeakBox()
+        var procID: AudioDeviceIOProcID?
+        try check(AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, nil) { _, inputData, _, outputData, _ in
+            let outputs = UnsafeMutableAudioBufferListPointer(outputData)
+            for buffer in outputs { memset(buffer.mData, 0, Int(buffer.mDataByteSize)) }
+            let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
+            for buffer in inputs {
+                guard let data = buffer.mData?.assumingMemoryBound(to: Float32.self) else { continue }
+                let count = Int(buffer.mDataByteSize) / MemoryLayout<Float32>.size
+                for index in 0..<count where abs(data[index]) > peakBox.value { peakBox.value = abs(data[index]) }
+            }
+        }, "IOProc")
+        guard let procID else { break }
+        defer { AudioDeviceStop(aggregateID, procID); AudioDeviceDestroyIOProcID(aggregateID, procID) }
+        try check(AudioDeviceStart(aggregateID, procID), "başlatma")
+
+        let seconds = arguments.count > 2 ? (Int(arguments[2]) ?? 6) : 6
+        for second in 1...seconds {
+            peakBox.value = 0
+            Thread.sleep(forTimeInterval: 1)
+            print(String(format: "  %d. sn — tap'e düşen tepe: %.5f", second, peakBox.value))
+            fflush(stdout)
+        }
+
     case "debug":
         print("Çalışan tap'ler ve aggregate aygıtlar:")
         for line in Diagnostics.audioObjects() { print("  " + line) }
@@ -131,42 +228,43 @@ do {
         let bundleID = try resolve(arguments[1])
         let groups = try AppGroup.current(settings: settings).filter(\.isUserFacing)
         let others = groups.filter { $0.bundleID != bundleID }
-        let alreadySolo = settings.hasSnapshot
-            && settings.volume(for: bundleID) >= 1
-            && !others.isEmpty
-            && others.allSatisfy { settings.isMuted($0.bundleID) }
+        _ = others
+        let alreadySolo = settings.exclusiveMute && settings.allowList == [bundleID]
 
-        if alreadySolo, let snapshot = settings.snapshot {
-            settings.volumes = snapshot
-            settings.snapshot = nil
+        if alreadySolo {
+            settings.exclusiveMute = false
+            settings.allowList = []
+            if let snapshot = settings.snapshot {
+                settings.volumes = snapshot
+                settings.snapshot = nil
+            }
             print("↩︎ solo kapatıldı, önceki duruma dönüldü")
         } else {
-            if settings.snapshot == nil { settings.snapshot = settings.volumes }
-            var volumes = settings.volumes
-            for other in others { volumes[other.bundleID] = 0 }
-            volumes.removeValue(forKey: bundleID)
-            settings.volumes = volumes
-            print("🎧 yalnız \(bundleID) duyuluyor")
+            if !settings.exclusiveMute { settings.snapshot = settings.volumes }
+            settings.exclusiveMute = true
+            settings.allowList = [bundleID]
+            print("🎧 yalnız \(bundleID) duyuluyor (sonradan açılanlar da susar)")
         }
         settings.recordUsage(bundleID)
         settings.broadcastChange()
 
     case "muteall", "hepsi":
         // Panel düğmesiyle aynı davranış: ikinci çağrıda önceki duruma döner.
-        if let snapshot = settings.snapshot {
-            settings.volumes = snapshot
-            settings.snapshot = nil
+        if settings.exclusiveMute {
+            settings.exclusiveMute = false
+            settings.allowList = []
+            if let snapshot = settings.snapshot {
+                settings.volumes = snapshot
+                settings.snapshot = nil
+            }
             settings.broadcastChange()
             print("↩︎ önceki duruma dönüldü")
         } else {
             settings.snapshot = settings.volumes
-            var volumes = settings.volumes
-            for group in try AppGroup.current(settings: settings) where group.isUserFacing {
-                volumes[group.bundleID] = 0
-            }
-            settings.volumes = volumes
+            settings.exclusiveMute = true      // liste değil kural: "izinliler hariç her şey"
+            settings.allowList = []
             settings.broadcastChange()
-            print("🔇 hepsi susturuldu (geri almak için tekrar çalıştır)")
+            print("🔇 hepsi susturuldu (sonradan açılanlar dahil; geri almak için tekrar çalıştır)")
         }
 
     case "lang", "dil":
@@ -186,11 +284,85 @@ do {
             }
         }
 
+    case "night", "gece":
+        guard arguments.count >= 2 else {
+            print("kullanım: shutup night <uygulama> [on|off]   ·   shutup night level <hafif|orta|guclu>")
+            print("şiddet: \(settings.nightIntensity)")
+            print("açık olanlar: " + (settings.nightModeApps.sorted().joined(separator: ", ")))
+            break
+        }
+        if arguments[1] == "level" || arguments[1] == "seviye" {
+            let map: [String: NightModeSettings.Intensity] = ["hafif": .light, "light": .light,
+                                                              "orta": .medium, "medium": .medium,
+                                                              "guclu": .strong, "güçlü": .strong, "strong": .strong]
+            guard arguments.count >= 3, let level = map[arguments[2].lowercased()] else {
+                print("seçenekler: hafif | orta | guclu"); exit(1)
+            }
+            settings.nightIntensity = level
+            settings.broadcastChange()
+            print("gece modu şiddeti: \(level)")
+            break
+        }
+        let bundleID = try resolve(arguments[1])
+        let enable = arguments.count < 3 ? !settings.isNightMode(bundleID) : (arguments[2] != "off")
+        settings.recordUsage(bundleID)
+        settings.setNightMode(enable, for: bundleID)
+        settings.broadcastChange()
+        print("\(enable ? "🌙 açık" : "☀️ kapalı"): \(bundleID)")
+
+    case "nighttest":
+        // Gece modunu sentetik "film" sinyaliyle ölçer: kısık diyalog ↔ yüksek aksiyon.
+        let sampleRate: Float = 48_000
+        let channels = 2
+        let sectionFrames = Int(sampleRate * 2)
+
+        func makeSignal() -> [Float] {
+            var samples: [Float] = []
+            let sections: [(Float, Float)] = [(0.03, 300), (0.60, 80), (0.03, 300), (0.60, 80)]
+            for (amplitude, frequency) in sections {
+                for frame in 0..<sectionFrames {
+                    let value = amplitude * sin(2 * .pi * frequency * Float(frame) / sampleRate)
+                    for _ in 0..<channels { samples.append(value) }
+                }
+            }
+            return samples
+        }
+
+        func rmsDb(_ samples: [Float], section: Int) -> Float {
+            let start = section * sectionFrames * channels
+            let end = start + sectionFrames * channels
+            let measureStart = start + (end - start) / 2   // zarf otursun
+            var sum: Float = 0
+            for index in measureStart..<end { sum += samples[index] * samples[index] }
+            return 20 * log10(max(sqrt(sum / Float(end - measureStart)), 1e-7))
+        }
+
+        for intensity in NightModeSettings.Intensity.allCases {
+            var samples = makeSignal()
+            let beforeQuiet = rmsDb(samples, section: 0)
+            let beforeLoud = rmsDb(samples, section: 1)
+
+            let processor = NightModeProcessor()
+            processor.configure(sampleRate: sampleRate, settings: NightModeSettings(intensity: intensity))
+            samples.withUnsafeMutableBufferPointer { buffer in
+                processor.process(buffer.baseAddress!, frameCount: sectionFrames * 4, channels: channels)
+            }
+
+            let afterQuiet = rmsDb(samples, section: 2)
+            let afterLoud = rmsDb(samples, section: 3)
+            print("\(intensity):")
+            print(String(format: "   diyalog: %.1f → %.1f dB  (%+.1f)", beforeQuiet, afterQuiet, afterQuiet - beforeQuiet))
+            print(String(format: "   patlama: %.1f → %.1f dB  (%+.1f)", beforeLoud, afterLoud, afterLoud - beforeLoud))
+            print(String(format: "   aradaki fark: %.1f dB → %.1f dB", beforeLoud - beforeQuiet, afterLoud - afterQuiet))
+        }
+
     case "forget", "sirala-sifirla":
         settings.resetUsage()
         print("kullanım sıklığı sıfırlandı, sıralama alfabetiğe döndü")
 
     case "reset":
+        settings.exclusiveMute = false
+        settings.allowList = []
         settings.snapshot = nil
         settings.volumes = [:]
         settings.broadcastChange()
@@ -206,6 +378,8 @@ do {
           shutup volume <uygulama> <0-100>  seviye ayarla
           shutup solo <uygulama>         bu hariç hepsini sustur / tekrar çalıştırınca geri al
           shutup muteall                 hepsini sustur / tekrar çalıştırınca geri al
+          shutup night <uygulama> [on|off]  gece modu (diyalogları yükseltir)
+          shutup night level <hafif|orta|guclu>
           shutup lang [kod]              arayüz dilini göster / değiştir
           shutup status                  uygulamanın o anki durumu
           shutup reset                   hepsini tam sese döndür

@@ -60,7 +60,7 @@ final class ShutUpDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshIcon() {
-        statusItem.button?.image = StatusIcon.image(muted: model.mutedCount > 0)
+        statusItem.button?.image = StatusIcon.image(muted: model.isSilencing)
     }
 }
 

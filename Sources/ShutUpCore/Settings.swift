@@ -20,7 +20,11 @@ public final class Settings {
     private let snapshotKey = "volumesSnapshot"
     private let usageKey = "usageCounts"
     private let knownMembersKey = "knownMemberBundleIDs"
+    private let exclusiveKey = "exclusiveMute"
+    private let allowKey = "allowList"
     private let languageKey = "languageCode"
+    private let nightAppsKey = "nightModeApps"
+    private let nightIntensityKey = "nightModeIntensity"
 
     private init() {
         defaults = UserDefaults(suiteName: Self.suiteName) ?? .standard
@@ -33,9 +37,18 @@ public final class Settings {
         set { defaults.set(newValue.mapValues(Double.init), forKey: volumesKey) }
     }
 
-    public func volume(for key: String) -> Float { volumes[key] ?? 1.0 }
+    public func volume(for key: String) -> Float {
+        if exclusiveMute && !allowList.contains(key) { return 0 }
+        return volumes[key] ?? 1.0
+    }
 
     public func setVolume(_ volume: Float, for key: String) {
+        if exclusiveMute {
+            // Modda "sesli olmak" izin listesinde yer almak demek.
+            var allowed = allowList
+            if volume > 0 { allowed.insert(key) } else { allowed.remove(key) }
+            allowList = allowed
+        }
         var current = volumes
         let clamped = max(0, min(1, volume))
         if clamped >= 1.0 { current.removeValue(forKey: key) } else { current[key] = clamped }
@@ -48,11 +61,58 @@ public final class Settings {
         volumes.filter { $0.value < 1 }
     }
 
+    // MARK: Gece modu
+    //
+    // Dinamik aralık sıkıştırma: filmde diyalog duyulsun, patlama bağırmasın.
+    // Uygulama başına açılır; şiddet ayarı ortaktır (bir kez ayarlanıp unutulan türden).
+
+    public var nightModeApps: Set<String> {
+        get { Set(defaults.stringArray(forKey: nightAppsKey) ?? []) }
+        set { defaults.set(Array(newValue).sorted(), forKey: nightAppsKey) }
+    }
+
+    public func isNightMode(_ key: String) -> Bool { nightModeApps.contains(key) }
+
+    public func setNightMode(_ enabled: Bool, for key: String) {
+        var apps = nightModeApps
+        if enabled { apps.insert(key) } else { apps.remove(key) }
+        nightModeApps = apps
+    }
+
+    public var nightIntensity: NightModeSettings.Intensity {
+        // Hiç ayarlanmadıysa "orta": filmde işe yarayan kademe bu.
+        get {
+            guard defaults.object(forKey: nightIntensityKey) != nil else { return .medium }
+            return NightModeSettings.Intensity(rawValue: defaults.integer(forKey: nightIntensityKey)) ?? .medium
+        }
+        set { defaults.set(newValue.rawValue, forKey: nightIntensityKey) }
+    }
+
+    public var nightSettings: NightModeSettings { NightModeSettings(intensity: nightIntensity) }
+
     // MARK: Arayüz dili
 
     public var languageCode: String {
         get { defaults.string(forKey: languageKey) ?? "tr" }
         set { defaults.set(newValue, forKey: languageKey) }
+    }
+
+    // MARK: "Şunlar hariç her şey sussun" modu
+    //
+    // Bu mod listeyi tersine çevirir. Eskiden "hepsini sustur" o anki uygulamaları tek tek
+    // yazıyordu; sonradan doğan bir süreç (AI araçlarının açtığı yeni pencere, yeni sekme)
+    // listede olmadığı için yarım saniyeliğine sesli geliyordu. Artık kural "şunlar hariç
+    // her şey" biçiminde kurulduğu için yeni doğan her süreç kapsama zaten dahil.
+
+    public var exclusiveMute: Bool {
+        get { defaults.bool(forKey: exclusiveKey) }
+        set { defaults.set(newValue, forKey: exclusiveKey) }
+    }
+
+    /// Bu modda duyulmaya devam edecek uygulamalar.
+    public var allowList: Set<String> {
+        get { Set(defaults.stringArray(forKey: allowKey) ?? []) }
+        set { defaults.set(Array(newValue).sorted(), forKey: allowKey) }
     }
 
     // MARK: Öğrenilen süreç kimlikleri
@@ -125,6 +185,12 @@ public final class Settings {
     public func isMuted(_ key: String) -> Bool { volume(for: key) == 0 }
 
     public func setMuted(_ muted: Bool, for key: String) {
+        if exclusiveMute {
+            var allowed = allowList
+            if muted { allowed.remove(key) } else { allowed.insert(key) }
+            allowList = allowed
+            return
+        }
         if muted {
             let current = volume(for: key)
             if current > 0 { rememberPreMute(current, for: key) }   // seviyeyi geri getirebilmek için

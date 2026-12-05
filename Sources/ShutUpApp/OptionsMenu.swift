@@ -44,6 +44,49 @@ final class OptionsMenu: NSObject {
         return item
     }
 
+    /// Gece modu menüsü — panelde kendi ay düğmesinden açılır.
+    ///
+    /// "Kapalı" seçeneği şart: şiddet listesinde kapatma yolu olmaması,
+    /// özelliği açıp kapatmanın tek yolunu satırlardaki ay düğmesi yapıyordu.
+    func showNightMenu() {
+        let submenu = NSMenu()
+
+        let off = NSMenuItem(title: L.t("off"), action: #selector(turnNightOff), keyEquivalent: "")
+        off.target = self
+        off.state = model.nightModeAppCount == 0 ? .on : .off
+        submenu.addItem(off)
+        submenu.addItem(.separator())
+        let titles: [(NightModeSettings.Intensity, String)] = [
+            (.light, L.t("intensityLight")),
+            (.medium, L.t("intensityMedium")),
+            (.strong, L.t("intensityStrong")),
+        ]
+        for (intensity, title) in titles {
+            let option = NSMenuItem(title: title, action: #selector(selectIntensity(_:)), keyEquivalent: "")
+            option.target = self
+            option.tag = intensity.rawValue
+            // Şiddet yalnızca gece modu bir yerde açıkken işaretli görünsün.
+            option.state = (model.nightModeAppCount > 0 && model.nightIntensity == intensity) ? .on : .off
+            submenu.addItem(option)
+        }
+
+        submenu.addItem(.separator())
+        let hint = NSMenuItem(title: L.t("nightModeHint"), action: nil, keyEquivalent: "")
+        hint.isEnabled = false
+        submenu.addItem(hint)
+
+        submenu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    @objc private func turnNightOff() {
+        model.turnNightModeOff()
+    }
+
+    @objc private func selectIntensity(_ sender: NSMenuItem) {
+        guard let intensity = NightModeSettings.Intensity(rawValue: sender.tag) else { return }
+        model.nightIntensity = intensity
+    }
+
     private func launchAtLoginItem() -> NSMenuItem {
         let item = NSMenuItem(title: L.t("launchAtLogin"), action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         item.target = self

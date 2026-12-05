@@ -152,10 +152,19 @@ struct PanelView: View {
             .help(model.bulkActive ? L.t("undo") : L.t("muteAll"))
 
             Button(L.t("exceptFront")) { model.soloFrontmost() }
-            if model.mutedCount > 0 {
+            if model.hasAnythingToRestore {
                 Button(L.t("unmuteAll")) { model.unmuteAll() }
             }
             Spacer()
+            Button {
+                model.showNightMenu()
+            } label: {
+                Image(systemName: model.nightModeAppCount > 0 ? "moon.fill" : "moon")
+                    .foregroundStyle(model.nightModeAppCount > 0 ? AnyShapeStyle(.indigo) : AnyShapeStyle(.primary))
+            }
+            .buttonStyle(.plain)
+            .help(L.t("nightMode"))
+
             Button {
                 model.showOptionsMenu()
             } label: {
@@ -191,6 +200,11 @@ private struct GroupRow: View {
     /// Böylece liste sakin kalır ama ayar bir hareket uzakta olur.
     private var showsSlider: Bool { hovering || (volume > 0 && volume < 1) }
 
+    private var isNight: Bool { model.isNightMode(group.bundleID) }
+
+    /// Ay düğmesi de kaydırıcı gibi: ya üstüne geliyorsun ya da zaten açık.
+    private var showsNightButton: Bool { hovering || isNight }
+
     private var volumeBinding: Binding<Double> {
         Binding(
             get: { Double(model.volume(group.bundleID)) },
@@ -199,6 +213,7 @@ private struct GroupRow: View {
     }
 
     private var subtitle: String? {
+        if isNight && volume >= 1 { return L.t("nightMode") }
         if volume > 0 && volume < 1 {
             return "%\(Int(volume * 100))" + (group.members.count > 1 ? " · " + L.t("processCount", group.members.count) : "")
         }
@@ -233,6 +248,18 @@ private struct GroupRow: View {
             // böylece belirip kaybolduğunda sağındaki düğmeleri itmiyor. Diğerleri sabit
             // genişlikte sütunlar; görünmedikleri durumda da yerlerini koruyorlar, yoksa
             // her satırda farklı hizaya düşüyorlardı.
+
+            if showsNightButton {
+                Button { model.toggleNightMode(group) } label: {
+                    Image(systemName: isNight ? "moon.fill" : "moon")
+                        .font(.system(size: 11))
+                        .foregroundStyle(isNight ? AnyShapeStyle(.indigo)
+                                                 : AnyShapeStyle(HierarchicalShapeStyle.tertiary))
+                        .frame(width: 18)
+                }
+                .buttonStyle(.plain)
+                .help(L.t("nightModeHint"))
+            }
 
             if showsSlider {
                 Slider(value: volumeBinding, in: 0...1) { editing in
