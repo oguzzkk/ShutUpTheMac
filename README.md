@@ -27,20 +27,43 @@ Existing tools (Background Music and friends) route the entire system output thr
 
 ## Requirements
 
-- macOS 14.2+ for process taps; **macOS 26+** for bundle-ID taps and process restore (the features that make muting survive process respawns).
+- macOS 15 or later (Apple Silicon or Intel). **macOS 26+** adds bundle-ID taps and process restore, the features that make muting survive process respawns.
 - Permission to record system audio. Muting requires it: a tap only silences a process while the tap is being read, so the app has to open an audio path. It never writes audio anywhere.
-- No Xcode. Swift toolchain from the Command Line Tools is enough.
+
+## Install
+
+1. Download `ShutUpTheMac-x.y.z.dmg` from the [latest release](https://github.com/oguzzkk/ShutUpTheMac/releases/latest).
+2. Open it and drag **Shut Up The Mac** onto **Applications**.
+3. Open it from Applications. The first time, macOS says it could not verify the app: it is signed with the project's own certificate, not an Apple Developer ID. Click **Done**, go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway** (available for about an hour after the first attempt). This is needed only once.
+4. Allow it to record system audio when asked.
+
+The app checks for updates once a day (or use **⋯ → Check for Updates…**) and offers to install new versions; it accepts only versions signed with the project's update key. The warning does not come back after updates.
+
+> **Switching from a copy you built yourself?** Quit it, remove it under **System Settings → General → Login Items**, run `tccutil reset All com.oguzkaan.shutupthemac`, delete the old copy, then install the release as above.
 
 ## Build
+
+No Xcode needed; the Swift toolchain from the Command Line Tools is enough.
 
 ```bash
 ./make-app.sh --install     # builds, bundles, signs, installs to /Applications and launches
 ./make-app.sh               # build only, into ./build
 ```
 
-The script hand-assembles the `.app` bundle (SwiftPM has no app-bundle product) and signs it. If a code signing identity named `Shut Up The Mac Dev` exists in your keychain it is used; otherwise the bundle is ad-hoc signed.
+The script hand-assembles the `.app` bundle (SwiftPM has no app-bundle product), embeds Sparkle and signs it. If a code signing identity named `Shut Up The Mac Dev` exists in your keychain it is used; otherwise the bundle is ad-hoc signed.
 
 > Ad-hoc signatures change on every build, and macOS ties privacy permissions to the signature — so with ad-hoc signing you have to grant audio permission again after every rebuild. Creating a stable self-signed identity avoids that.
+
+### Releasing
+
+```bash
+./release.sh 1.2.0            # universal build, signature checks, DMG and signed appcast in dist/ — publishes nothing
+./release.sh 1.2.0 --publish  # release commit + tag, GitHub release with the DMG, then appcast.xml on main
+```
+
+Preparing needs a clean, committed tree. Publishing goes out only from the prepared commit, checks the DMG against the appcast signature again, and can be re-run if it stops halfway.
+
+Updates go out through [Sparkle](https://sparkle-project.org): installed copies read `appcast.xml` from this repository and download the DMG from the release. Both the appcast and the DMG must carry a valid EdDSA signature for the key built into the installed copy. A release needs the `Shut Up The Mac Dev` signing identity and the update key at `~/Library/Application Support/ShutUpTheMac/signing/sparkle-ed25519.key`. Keep both backed up, ideally separately: a new certificate makes every user grant the audio permission again, and without the update key installed copies can no longer be updated.
 
 ## CLI
 

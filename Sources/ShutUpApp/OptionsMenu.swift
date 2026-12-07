@@ -8,11 +8,17 @@ import ShutUpCore
 /// kapanıyordu — dil listesi açılıp hemen kayboluyordu. AppKit menüsü açıkken
 /// kendi döngüsünü çalıştırır, arkadaki tazelemelerden etkilenmez.
 @MainActor
-final class OptionsMenu: NSObject {
+final class OptionsMenu: NSObject, NSMenuItemValidation {
     private let model: ShutUpModel
 
     init(model: ShutUpModel) {
         self.model = model
+    }
+
+    /// "Güncellemeleri denetle…" Sparkle bir oturumun ortasındayken pasif.
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(checkForUpdates) { return model.canCheckForUpdates }
+        return true
     }
 
     func show() {
@@ -21,6 +27,9 @@ final class OptionsMenu: NSObject {
         menu.addItem(.separator())
         menu.addItem(launchAtLoginItem())
         menu.addItem(systemProcessesItem())
+        menu.addItem(.separator())
+        menu.addItem(versionItem())
+        menu.addItem(checkForUpdatesItem())
         menu.addItem(.separator())
         menu.addItem(quitItem())
 
@@ -102,6 +111,19 @@ final class OptionsMenu: NSObject {
         return item
     }
 
+    /// Hangi sürümün kurulu olduğu görünsün (tıklanmaz).
+    private func versionItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "Shut Up The Mac \(model.appVersion)", action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        return item
+    }
+
+    private func checkForUpdatesItem() -> NSMenuItem {
+        let item = NSMenuItem(title: L.t("checkForUpdates"), action: #selector(checkForUpdates), keyEquivalent: "")
+        item.target = self
+        return item
+    }
+
     private func quitItem() -> NSMenuItem {
         let item = NSMenuItem(title: L.t("quit"), action: #selector(quit), keyEquivalent: "")
         item.target = self
@@ -121,6 +143,10 @@ final class OptionsMenu: NSObject {
 
     @objc private func toggleSystemProcesses() {
         model.showsSystemProcesses.toggle()
+    }
+
+    @objc private func checkForUpdates() {
+        model.checkForUpdates()
     }
 
     @objc private func quit() {

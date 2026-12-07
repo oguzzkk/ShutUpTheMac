@@ -15,6 +15,11 @@ struct PanelView: View {
                 Divider()
             }
 
+            if let version = model.pendingUpdateVersion {
+                updateBanner(version)
+                Divider()
+            }
+
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     section(title: model.playingGroups.isEmpty ? nil : L.t("nowPlaying"),
@@ -69,6 +74,25 @@ struct PanelView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Color.orange.opacity(0.08))
+    }
+
+    /// Arka planda bulunan güncelleme. Sparkle'ın penceresi başka uygulamaların arkasında
+    /// kalmasın diye kendiliğinden açılmıyor; buradan açılıyor.
+    private func updateBanner(_ version: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.circle.fill")
+                .foregroundStyle(.blue)
+                .font(.system(size: 12))
+            Text(L.t("updateReady", version))
+                .font(.system(size: 12))
+            Spacer()
+            Button(L.t("updateInstall")) { model.checkForUpdates() }
+                .font(.system(size: 12))
+                .buttonStyle(.link)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.blue.opacity(0.08))
     }
 
     private var searchBar: some View {

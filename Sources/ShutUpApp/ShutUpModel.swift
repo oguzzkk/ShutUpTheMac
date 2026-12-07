@@ -186,6 +186,28 @@ final class ShutUpModel: ObservableObject {
 
     func showOptionsMenu() { optionsMenu.show() }
 
+    // MARK: Güncellemeler
+
+    private let updater = Updater()
+
+    /// Arka planda bulunmuş, kullanıcının henüz görmediği yeni sürüm (paneldeki şerit için).
+    @Published private(set) var pendingUpdateVersion: String?
+
+    func startUpdater() {
+        updater.onPendingVersionChange = { [weak self] version in self?.pendingUpdateVersion = version }
+        updater.start()
+    }
+
+    func checkForUpdates() { updater.checkForUpdates() }
+
+    /// Sparkle bir güncelleme oturumunun ortasındaysa (ör. arka planda indiriyorsa) yeni kontrol
+    /// başlatılamaz; menü öğesi o sırada pasif görünsün.
+    var canCheckForUpdates: Bool { updater.canCheckForUpdates }
+
+    var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+    }
+
     func setLanguage(_ code: String) {
         settings.languageCode = code
         objectWillChange.send()
@@ -351,6 +373,8 @@ final class ShutUpModel: ObservableObject {
             "tumunuAcGorunur": hasAnythingToRestore,
             "simgeBantli": isSilencing,
             "mikrofonIzni": AVCaptureDevice.authorizationStatus(for: .audio).rawValue,
+            "surum": appVersion,
+            "guncellemeBekliyor": pendingUpdateVersion ?? "",
         ]
         // Zaman damgası dışındaki içerik aynıysa diske yazma (yoklama her 1,5 sn çalışıyor).
         var comparable = status
@@ -508,6 +532,11 @@ final class ShutUpModel: ObservableObject {
     var launchesAtLogin: Bool {
         get { SMAppService.mainApp.status == .enabled }
         set {
+            // Geçici bir yerden çalışırken kayıt o yola yapılır ve uygulama taşınınca bozulur.
+            if newValue && AppLocation.isTemporary {
+                AppLocation.askToMove()
+                return
+            }
             do {
                 if newValue {
                     if SMAppService.mainApp.status != .enabled { try SMAppService.mainApp.register() }

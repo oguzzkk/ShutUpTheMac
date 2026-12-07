@@ -35,7 +35,14 @@ final class ShutUpDelegate: NSObject, NSApplicationDelegate {
         if ProcessInfo.processInfo.environment["SHUTUP_OPEN_PANEL"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.togglePanel() }
         }
-        model.ensureLaunchAtLogin()
+        // Geçici bir yerden (DMG'nin içi, Gatekeeper'ın rastgele kopyası) çalışırken giriş öğesi
+        // o yola kaydolur ve güncelleme kurulamaz.
+        if AppLocation.isTemporary {
+            AppLocation.askToMove()
+        } else {
+            model.ensureLaunchAtLogin()
+        }
+        model.startUpdater()
 
         // Simge, susturulmuş uygulama var mı bilgisini yansıtsın.
         model.objectWillChange
