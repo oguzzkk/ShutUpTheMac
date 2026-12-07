@@ -37,7 +37,7 @@ Existing tools (Background Music and friends) route the entire system output thr
 3. Open it from Applications. The first time, macOS says it could not verify the app: it is signed with the project's own certificate, not an Apple Developer ID. Click **Done**, go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway** (available for about an hour after the first attempt). This is needed only once.
 4. Allow it to record system audio when asked.
 
-The app checks for updates once a day (or use **⋯ → Check for Updates…**) and offers to install new versions; it accepts only versions signed with the project's update key. The warning does not come back after updates.
+The app checks for updates every hour (or use **⋯ → Check for Updates…**). When a new version is out it shows a notification and a strip in the panel; clicking either opens the update window. It accepts only versions signed with the project's update key, and the warning does not come back after updates.
 
 > **Switching from a copy you built yourself?** Quit it, remove it under **System Settings → General → Login Items**, run `tccutil reset All com.oguzkaan.shutupthemac`, delete the old copy, then install the release as above.
 

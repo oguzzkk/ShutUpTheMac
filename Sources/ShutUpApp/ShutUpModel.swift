@@ -204,6 +204,9 @@ final class ShutUpModel: ObservableObject {
     /// başlatılamaz; menü öğesi o sırada pasif görünsün.
     var canCheckForUpdates: Bool { updater.canCheckForUpdates }
 
+    var notificationPermission: String { updater.notificationPermission }
+    var lastNotifiedUpdateVersion: String { updater.lastNotifiedVersion }
+
     var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
     }
@@ -375,6 +378,8 @@ final class ShutUpModel: ObservableObject {
             "mikrofonIzni": AVCaptureDevice.authorizationStatus(for: .audio).rawValue,
             "surum": appVersion,
             "guncellemeBekliyor": pendingUpdateVersion ?? "",
+            "bildirimIzni": notificationPermission,
+            "sonBildirilenSurum": lastNotifiedUpdateVersion,
         ]
         // Zaman damgası dışındaki içerik aynıysa diske yazma (yoklama her 1,5 sn çalışıyor).
         var comparable = status

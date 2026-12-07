@@ -126,6 +126,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>SUFeedURL</key><string>$FEED_URL</string>
     <key>SUPublicEDKey</key><string>$SPARKLE_PUBLIC_KEY</string>
     <key>SUEnableAutomaticChecks</key><true/>
+    <!-- Saatte bir kontrol (Sparkle'ın izin verdiği en sık aralık): yeni sürüm en geç bir saat
+         içinde bildirim olarak görünür. Her seferinde ~1 KB'lık appcast okunuyor. -->
+    <key>SUScheduledCheckInterval</key><integer>3600</integer>
     <!-- Güncellemeyi yalnızca EdDSA anahtarı yetkilendirsin: DMG açılmadan imzası doğrulanır ve
          appcast'in kendisi de imzalı olmalı. Bunlar olmadan imza sertifikası tek başına (ya da
          değiştirilmiş bir appcast) güncelleme yetkilendirebiliyordu. -->
