@@ -1,8 +1,19 @@
-<?xml version="1.0" standalone="yes"?><!-- sparkle-sign-warning:
+<?xml version="1.0" standalone="yes"?>
+<!-- sparkle-sign-warning:
 IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
---><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+-->
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
     <channel>
         <title>Shut Up The Mac</title>
+        <item>
+            <title>1.2.0</title>
+            <pubDate>Mon, 07 Dec 2026 15:11:26 +0300</pubDate>
+            <link>https://github.com/oguzzkk/ShutUpTheMac/releases</link>
+            <sparkle:version>1.2.0</sparkle:version>
+            <sparkle:shortVersionString>1.2.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/oguzzkk/ShutUpTheMac/releases/download/v1.2.0/ShutUpTheMac-1.2.0.dmg" length="2451629" type="application/octet-stream" sparkle:edSignature="x9W3MPgdnOE2LcrpEn9a5La6wvwRLbKp3+Iy8wg6MnWvH2XI/53amBhFkwu9dw8HfVP7E84PmJQWJyARzis5Cw=="/>
+        </item>
         <item>
             <title>1.1.0</title>
             <pubDate>Mon, 07 Dec 2026 14:35:05 +0300</pubDate>
@@ -10,10 +21,11 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
             <sparkle:version>1.1.0</sparkle:version>
             <sparkle:shortVersionString>1.1.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/oguzzkk/ShutUpTheMac/releases/download/v1.1.0/ShutUpTheMac-1.1.0.dmg" length="2426822" type="application/octet-stream" sparkle:edSignature="ny1ShyOr1FS5aAJenkZp++crnmqwxFsJy8Bg7GH6JDHWpiouRMEZcxXR4btZkOUb5oR2qCFotjQx2bbFg3gpDQ=="></enclosure>
+            <enclosure url="https://github.com/oguzzkk/ShutUpTheMac/releases/download/v1.1.0/ShutUpTheMac-1.1.0.dmg" length="2426822" type="application/octet-stream" sparkle:edSignature="ny1ShyOr1FS5aAJenkZp++crnmqwxFsJy8Bg7GH6JDHWpiouRMEZcxXR4btZkOUb5oR2qCFotjQx2bbFg3gpDQ=="/>
         </item>
     </channel>
-</rss><!-- sparkle-signatures:
-edSignature: PhfmxYV6YPBion9SYSBjtlhCChbSOMhcjmB3WKr+oYtLxoPxidtL/WNrajhOmUL6PybjoJRjICe1cp3lgxpgAg==
-length: 1133
+</rss>
+<!-- sparkle-signatures:
+edSignature: axZHTGPL9wLtMbWpB3RG8iAfzz/DYjXL32FByXcIDFjJ5dkp91QqU5PjByvwUM0AZshnOFiu31B6zTTkcTu/Cw==
+length: 1811
 -->
